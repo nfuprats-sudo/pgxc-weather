@@ -6,11 +6,15 @@ import datetime
 import http.client
 import struct
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 HEAD_BYTES = 1024
+# Seconds before each retry: the first is instant (a stale kept-alive connection),
+# the rest outlast a short network outage, which would otherwise lose a 2 h build.
+RETRY_WAITS = (0, 5, 15, 30, 60)
 
 
 _local = threading.local()
@@ -23,7 +27,7 @@ def _get(url, start, end):
     conns = getattr(_local, "conns", None)
     if conns is None:
         conns = _local.conns = {}
-    for attempt in range(3):
+    for wait in (*RETRY_WAITS, None):
         conn = conns.get(parts.netloc)
         if conn is None:
             conn = conns[parts.netloc] = http.client.HTTPSConnection(parts.netloc, timeout=60)
@@ -31,11 +35,14 @@ def _get(url, start, end):
             conn.request("GET", parts.path, headers={"Range": f"bytes={start}-{end}"})
             r = conn.getresponse()
             body = r.read()
+            if r.status >= 500 and wait is not None:
+                raise http.client.HTTPException(f"HTTP {r.status}")
         except (http.client.HTTPException, OSError):
             conn.close()
             conns.pop(parts.netloc, None)
-            if attempt == 2:
+            if wait is None:
                 raise
+            time.sleep(wait)
             continue
         if r.status == 416:
             raise urllib.error.HTTPError(url, 416, "range not satisfiable", r.headers, None)
